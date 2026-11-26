@@ -718,14 +718,20 @@ static int worker_send_rspro(struct bankd_worker *worker, RsproPDU_t *pdu)
 	ipa_prepend_header_ext(msg, IPAC_PROTO_EXT_RSPRO);
 	ipa_prepend_header(msg, IPAC_PROTO_OSMO);
 
-	/* actually send it through the socket */
-	rc = write(worker->client.fd, msgb_data(msg), msgb_length(msg));
-	if (rc == msgb_length(msg))
-		rc = 0;
-	else {
-		LOGW(worker, "error during write: %d != %d\n", rc, msgb_length(msg));
-		rc = -1;
+	/* actually send it through the socket; a blocking write() may still
+	 * transfer less than requested, e.g. if interrupted by a signal */
+	while (msgb_length(msg) > 0) {
+		rc = write(worker->client.fd, msgb_data(msg), msgb_length(msg));
+		if (rc == -1 && errno == EINTR)
+			continue;
+		if (rc <= 0) {
+			LOGW(worker, "error during write (%u bytes remaining): %s\n",
+			     msgb_length(msg), rc < 0 ? strerror(errno) : "no progress");
+			break;
+		}
+		msgb_pull(msg, rc);
 	}
+	rc = (msgb_length(msg) == 0) ? 0 : -1;
 
 	msgb_free(msg);
 
