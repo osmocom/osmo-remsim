@@ -21,7 +21,7 @@ pcsc_test_LDADD = $(top_builddir)/src/libosmo-rspro.la \
 		  $(NULL)
 
 osmo_remsim_bankd_SOURCES = ../slotmap.c ../rspro_client_fsm.c ../debug.c \
-			  bankd_main.c bankd_pcsc.c gsmtap.c
+			  bankd_main.c bankd_worker.c bankd_pcsc.c gsmtap.c
 osmo_remsim_bankd_LDADD = $(top_builddir)/src/libosmo-rspro.la \
 			  $(OSMONETIF_LIBS) \
 			  $(OSMOGSM_LIBS) \

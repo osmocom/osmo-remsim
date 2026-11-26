@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -143,6 +144,19 @@ struct bankd {
 		int gsmtap_slot;
 	} cfg;
 };
+
+extern struct bankd *g_bankd;
+
+/* signal indicates to worker thread that its map has been deleted */
+#define SIGMAPDEL	SIGRTMIN+1
+#define SIGMAPADD	SIGRTMIN+2
+
+/* bankd_worker.c */
+void *worker_main(void *arg);
+void worker_talloc_report(void);
+void handle_sig_mapdel(int sig);
+void handle_sig_mapadd(int sig);
+void handle_sig_pipe(int sig);
 
 int bankd_pcsc_read_slotnames(struct bankd *bankd, const char *csv_file);
 const char *bankd_pcsc_get_slot_name(struct bankd *bankd, const struct bank_slot *slot);
