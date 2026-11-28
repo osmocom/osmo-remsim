@@ -1,17 +1,16 @@
 #pragma once
 
 #include <stdbool.h>
-#include <signal.h>
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
-
-#include <pthread.h>
 
 #include <wintypes.h>
 #include <winscard.h>
 
 #include <osmocom/core/linuxlist.h>
+#include <osmocom/core/select.h>
+#include <osmocom/core/timer.h>
 
 #include "rspro_util.h"
 #include "slotmap.h"
@@ -24,41 +23,30 @@ extern struct value_string worker_state_names[];
 	LOGP(DBANKDW, LOGL_INFO, "[%03u B%u:%u %s] " fmt, (w)->num, (w)->slot.bank_id, (w)->slot.slot_nr, get_value_string(worker_state_names, (w)->state), \
 		## args)
 
+/* file descriptor number of the client connection in a worker process */
+#define BANKD_WORKER_CLIENT_FD	3
+
 struct bankd;
 
 enum bankd_worker_state {
-	/* just started*/
-	BW_ST_INIT,
-	/* blocking in the accept() call on the server socket fd */
-	BW_ST_ACCEPTING,
-	/* TCP established, but peer not yet identified itself */
-	BW_ST_CONN_WAIT_ID,
-	/* TCP established, client has identified itself, no mapping */
-	BW_ST_CONN_CLIENT,
-	/* TCP established, client has identified itself, waiting for mapping */
-	BW_ST_CONN_CLIENT_WAIT_MAP,
 	/* TCP established, client has identified itself, mapping exists */
 	BW_ST_CONN_CLIENT_MAPPED,
 	/* TCP established, client identified, mapping exists, card opened */
 	BW_ST_CONN_CLIENT_MAPPED_CARD,
-	/* TCP established, client identified, but mapping [meanwhile] removed */
-	BW_ST_CONN_CLIENT_UNMAPPED
 };
 
 
-/* bankd worker instance; one per card/slot, includes thread */
+/* bankd worker instance; one per worker process (client connection / card slot) */
 struct bankd_worker {
-	/* global list of workers */
-	struct llist_head list;
 	/* back-pointer to bankd */
 	struct bankd *bankd;
 
 	/* name of the worker */
 	char *name;
 
-	/* thread number */
+	/* worker number (used for logging) */
 	unsigned int num;
-	/* worker thread state */
+	/* worker state */
 	enum bankd_worker_state state;
 	/* timeout to use for blocking read */
 	unsigned int timeout;
@@ -66,9 +54,7 @@ struct bankd_worker {
 	/* slot number we are representing */
 	struct bank_slot slot;
 
-	/* thread of this worker. */
-	pthread_t thread;
-	/* top talloc context for this worker/thread */
+	/* top talloc context for this worker */
 	void *tall_ctx;
 
 	const struct bankd_driver_ops *ops;
@@ -113,28 +99,27 @@ struct bankd_driver_ops {
 	int (*reset_card)(struct bankd_worker *worker, bool cold_reset);
 	int (*transceive)(struct bankd_worker *worker, const uint8_t *out, size_t out_len,
 			  uint8_t *in, size_t *in_len);
-	/* called at cleanup time of a worker thread: clear any driver related state */
+	/* called at cleanup time of a worker: clear any driver related state */
 	void (*cleanup)(struct bankd_worker *worker);
 };
 
-/* global bank deamon */
+/* global bank daemon.  In the main process, all members are used.  In a worker
+ * process, only comp_id and cfg are used (and pcsc_slot_names is empty). */
 struct bankd {
 	struct app_comp_id comp_id;
 	/* RSPRO connection to the remsim-server */
 	struct rspro_server_conn srvc;
 
-	/* TCP socket at which we are listening */
-	int accept_fd;
+	/* TCP socket at which we are listening for client connections */
+	struct osmo_fd accept_ofd;
+	/* re-enables accept_ofd after accept() has failed */
+	struct osmo_timer_list accept_timer;
 
-	/* list of slot mappings. only ever modified in main thread! */
+	/* list of slot mappings */
 	struct slotmaps *slotmaps;
 
-	/* pthread ID of main thread */
-	pthread_t main;
-
-	/* list of bankd_workers. accessed/modified by multiple threads; protected by mutex */
-	struct llist_head workers;
-	pthread_mutex_t workers_mutex;
+	/* list of client connections (struct bankd_client) */
+	struct llist_head clients;
 
 	struct llist_head pcsc_slot_names;
 
@@ -142,21 +127,18 @@ struct bankd {
 		bool permit_shared_pcsc;
 		char *gsmtap_host;
 		int gsmtap_slot;
+		/* logging related options, to be passed on to worker processes */
+		const char *log_mask;
+		int log_level;
+		bool log_timestamp;
+		bool log_disable_color;
 	} cfg;
 };
 
 extern struct bankd *g_bankd;
 
-/* signal indicates to worker thread that its map has been deleted */
-#define SIGMAPDEL	SIGRTMIN+1
-#define SIGMAPADD	SIGRTMIN+2
-
 /* bankd_worker.c */
-void *worker_main(void *arg);
-void worker_talloc_report(void);
-void handle_sig_mapdel(int sig);
-void handle_sig_mapadd(int sig);
-void handle_sig_pipe(int sig);
+int bankd_worker_main(int argc, char **argv);
 
 int bankd_pcsc_read_slotnames(struct bankd *bankd, const char *csv_file);
 const char *bankd_pcsc_get_slot_name(struct bankd *bankd, const struct bank_slot *slot);

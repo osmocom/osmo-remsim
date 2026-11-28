@@ -21,17 +21,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <string.h>
 #include <signal.h>
 #include <unistd.h>
 #include <errno.h>
-
-#include <pthread.h>
+#include <getopt.h>
 
 #include <sys/socket.h>
+#include <sys/prctl.h>
+#include <sys/select.h>
 #include <netdb.h>
 
 #include <osmocom/core/linuxlist.h>
 #include <osmocom/core/logging.h>
+#include <osmocom/core/application.h>
+#include <osmocom/core/utils.h>
 
 #include <osmocom/gsm/ipa.h>
 #include <osmocom/gsm/protocol/ipaccess.h>
@@ -45,21 +49,33 @@
 #include "rspro_util.h"
 #include "gsmtap.h"
 
+/* how long (seconds) may it take a worker to terminate after receiving SIGTERM.  This is
+ * a safety net, so it must be longer than WORKER_TERM_TIMEOUT of the main process. */
+#define WORKER_EXIT_TIMEOUT	5
+
+/* special return codes, indicating an orderly termination of the worker */
+#define WORKER_RC_TERMINATED	-23	/* main process asked us to terminate */
+#define WORKER_RC_DISCONNECTED	-24	/* client closed the connection */
+
 /***********************************************************************
- * bankd worker thread
+ * bankd worker process
+ *
+ * A worker process is spawned by the main bankd process for each client
+ * connection, once the client has identified itself and a slot mapping
+ * exists.  It inherits the client connection as BANKD_WORKER_CLIENT_FD and
+ * gets everything else it needs via command line arguments.  It terminates
+ * once the client connection is gone, or on SIGTERM (e.g. the mapping has
+ * been removed).
  ***********************************************************************/
 
-static __thread struct bankd_worker *g_worker;
+static struct bankd_worker *g_worker;
+
+/* set by the SIGTERM handler: the main process wants us to terminate */
+static volatile sig_atomic_t g_terminate = 0;
 
 struct value_string worker_state_names[] = {
-	{ BW_ST_INIT, 			"INIT" },
-	{ BW_ST_ACCEPTING,		"ACCEPTING" },
-	{ BW_ST_CONN_WAIT_ID,		"CONN_WAIT_ID" },
-	{ BW_ST_CONN_CLIENT,		"CONN_CLIENT" },
-	{ BW_ST_CONN_CLIENT_WAIT_MAP,	"CONN_CLIENT_WAIT_MAP" },
 	{ BW_ST_CONN_CLIENT_MAPPED,	"CONN_CLIENT_MAPPED" },
 	{ BW_ST_CONN_CLIENT_MAPPED_CARD,"CONN_CLIENT_MAPPED_CARD" },
-	{ BW_ST_CONN_CLIENT_UNMAPPED,	"CONN_CLIENT_UNMAPPED" },
 	{ 0, NULL }
 };
 
@@ -82,49 +98,24 @@ static void worker_set_state_timeout(struct bankd_worker *worker, enum bankd_wor
 	worker->timeout = timeout_secs;
 }
 
-/* signal handler for receiving SIGMAPDEL from main thread */
-void handle_sig_mapdel(int sig)
+/* signal handler for receiving SIGTERM from the main process */
+static void handle_sig_term(int sig)
 {
 	/* DO NOT LOG ANYTHING HERE, IT WILL DEADLOCK WITH THE osmo_log_tgt_mutex */
-	OSMO_ASSERT(sig == SIGMAPDEL);
-	if (g_worker->state >= BW_ST_CONN_CLIENT_MAPPED) {
-		g_worker->slot.bank_id = 0xffff;
-		g_worker->slot.slot_nr = 0xffff;
-		worker_set_state(g_worker, BW_ST_CONN_CLIENT_UNMAPPED, true);
-	}
+	g_terminate = 1;
+	/* If we're stuck in a PC/SC call, nobody is going to check g_terminate.  Normally the main
+	 * process would send us SIGKILL, but it may be gone already (see PR_SET_PDEATHSIG).  Make
+	 * sure that we don't stay around forever: the default action of SIGALRM is to terminate. */
+	alarm(WORKER_EXIT_TIMEOUT);
 }
 
-/* signal handler for receiving SIGMAPADD from main thread */
-void handle_sig_mapadd(int sig)
+/* signal handler for receiving SIGUSR1 (forwarded by the main process) */
+static void handle_sig_usr1(int sig)
 {
-	/* DO NOT LOG ANYTHING HERE, IT WILL DEADLOCK WITH THE osmo_log_tgt_mutex */
-	/* do nothing */
-}
-
-/* signal handler for receiving SIGPIPE from worker thread */
-void handle_sig_pipe(int sig)
-{
-	/* DO NOT LOG ANYTHING HERE, IT WILL DEADLOCK WITH THE osmo_log_tgt_mutex */
-	/* do nothing */
-}
-
-/* dump the talloc state of the calling worker thread (called from SIGUSR1 handler) */
-void worker_talloc_report(void)
-{
+	OSMO_ASSERT(sig == SIGUSR1);
+	/* FIXME: WE SHOULD NOT LOG ANYTHING HERE, IT WILL DEADLOCK WITH THE osmo_log_tgt_mutex */
 	fprintf(stderr, "=== Talloc Report of %s\n", g_worker->name);
 	talloc_report_full(g_worker->tall_ctx, stderr);
-}
-
-static void worker_cleanup(void *arg)
-{
-	struct bankd_worker *worker = (struct bankd_worker *) arg;
-	struct bankd *bankd = worker->bankd;
-
-	/* FIXME: should we still do this? in the thread ?!? */
-	pthread_mutex_lock(&bankd->workers_mutex);
-	llist_del(&worker->list);
-	talloc_free(worker);	/* FIXME: is this safe? */
-	pthread_mutex_unlock(&bankd->workers_mutex);
 }
 
 static int worker_open_card(struct bankd_worker *worker)
@@ -132,16 +123,6 @@ static int worker_open_card(struct bankd_worker *worker)
 	int rc;
 
 	OSMO_ASSERT(worker->state == BW_ST_CONN_CLIENT_MAPPED);
-
-	if (!worker->reader.name) {
-		/* resolve PC/SC reader name from slot_id -> name map */
-		worker->reader.name = bankd_pcsc_get_slot_name(worker->bankd, &worker->slot);
-		if (!worker->reader.name) {
-			LOGW(worker, "No PC/SC reader name configured for %u/%u, fix your config\n",
-				worker->slot.bank_id, worker->slot.slot_nr);
-			return -1;
-		}
-	}
 	OSMO_ASSERT(worker->reader.name);
 
 	rc = worker->ops->open_card(worker);
@@ -155,24 +136,58 @@ static int worker_open_card(struct bankd_worker *worker)
 }
 
 
+/* Wait for the client socket to become readable.  Fails with EINTR if a signal was received, or if we
+ * have already been asked to terminate.  SIGTERM is blocked between checking g_terminate and waiting:
+ * otherwise we might not notice it, as no system call would be interrupted. */
+static int wait_for_client_or_timeout(struct bankd_worker *worker, unsigned int timeout_secs)
+{
+	struct timespec tout = { timeout_secs, 0 };
+	int fd = worker->client.fd;
+	sigset_t block, orig;
+	fd_set readset;
+	int rc, err;
+
+	FD_ZERO(&readset);
+	FD_SET(fd, &readset);
+
+	sigemptyset(&block);
+	sigaddset(&block, SIGTERM);
+	sigprocmask(SIG_BLOCK, &block, &orig);
+	if (g_terminate) {
+		rc = -1;
+		err = EINTR;
+	} else {
+		rc = pselect(fd + 1, &readset, NULL, NULL, timeout_secs ? &tout : NULL, &orig);
+		err = errno;
+	}
+	sigprocmask(SIG_SETMASK, &orig, NULL);
+
+	errno = err;
+	return rc;
+}
+
 /* blocking recv of exactly 'len' bytes from the client socket.  Returns 'len' on
- * success, a smaller non-negative value if the peer closed the connection, -23 if
- * the worker got unmapped meanwhile, or a negative value on error. */
+ * success, a smaller non-negative value if the peer closed the connection,
+ * WORKER_RC_TERMINATED if we have been asked to terminate meanwhile,
+ * WORKER_RC_DISCONNECTED if the peer reset the connection, or a different
+ * negative value on error. */
 static int blocking_recv_exact(struct bankd_worker *worker, uint8_t *buf, unsigned int len)
 {
 	unsigned int received = 0;
 	int rc;
 
-	/* we use 'recv' and not 'read' below, as 'recv' will always fail with -EINTR
-	 * in case of a signal being received */
-
 	while (received < len) {
-		rc = recv(worker->client.fd, buf + received, len - received, 0);
+		/* don't block in recv(), see wait_for_client_or_timeout() */
+		rc = wait_for_client_or_timeout(worker, 0);
+		if (rc > 0)
+			rc = recv(worker->client.fd, buf + received, len - received, 0);
 		if (rc == -1 && errno == EINTR) {
-			if (worker->state == BW_ST_CONN_CLIENT_UNMAPPED)
-				return -23;
+			if (g_terminate)
+				return WORKER_RC_TERMINATED;
 			continue;
-		} else if (rc < 0)
+		} else if (rc == -1 && errno == ECONNRESET)
+			return WORKER_RC_DISCONNECTED;
+		else if (rc < 0)
 			return rc;
 		else if (rc == 0)
 			break; /* connection closed by peer */
@@ -197,6 +212,8 @@ static int blocking_ipa_read(struct bankd_worker *worker, uint8_t *buf, unsigned
 	rc = blocking_recv_exact(worker, buf, sizeof(*hh));
 	if (rc < 0)
 		return rc;
+	else if (rc == 0)
+		return WORKER_RC_DISCONNECTED;
 	else if (rc < sizeof(*hh))
 		return -2;
 
@@ -254,31 +271,6 @@ static int worker_send_rspro(struct bankd_worker *worker, RsproPDU_t *pdu)
 	return rc;
 }
 
-/* attempt to obtain slot-map */
-static int worker_try_slotmap(struct bankd_worker *worker)
-{
-	struct slot_mapping *slmap;
-
-	slotmaps_rdlock(worker->bankd->slotmaps);
-	slmap = slotmap_by_client_nolock(worker->bankd->slotmaps, &worker->client.clslot);
-	if (!slmap) {
-		slotmaps_unlock(worker->bankd->slotmaps);
-		LOGW(worker, "No slotmap (yet) for client C(%u:%u)\n",
-			worker->client.clslot.client_id, worker->client.clslot.slot_nr);
-		/* check in 10s if the map has been installed meanwhile by main thread */
-		worker_set_state_timeout(worker, BW_ST_CONN_CLIENT_WAIT_MAP, 10);
-		return -1;
-	} else {
-		LOGW(worker, "slotmap found: C(%u:%u) -> B(%u:%u)\n",
-			slmap->client.client_id, slmap->client.slot_nr,
-			slmap->bank.bank_id, slmap->bank.slot_nr);
-		worker->slot = slmap->bank;
-		slotmaps_unlock(worker->bankd->slotmaps);
-		worker_set_state_timeout(worker, BW_ST_CONN_CLIENT_MAPPED, 10);
-		return worker_open_card(worker);
-	}
-}
-
 /* inform the remote end (client) about the (new) ATR */
 static int worker_send_atr(struct bankd_worker *worker)
 {
@@ -299,37 +291,17 @@ static int worker_send_atr(struct bankd_worker *worker)
 	return worker_send_rspro(worker, set_atr);
 }
 
-static int worker_handle_connectClientReq(struct bankd_worker *worker, const RsproPDU_t *pdu)
+/* The client's connectClientReq has already been handled by the main process, which then
+ * spawned us.  Try to open the card and send the connectClientRes (and the ATR) to the client. */
+static int worker_handle_connect(struct bankd_worker *worker)
 {
-	const struct ComponentIdentity *cid = &pdu->msg.choice.connectClientReq.identity;
 	RsproPDU_t *resp = NULL;
 	e_ResultCode res;
 	int rc;
 
-	OSMO_ASSERT(pdu->msg.present == RsproPDUchoice_PR_connectClientReq);
+	worker_set_state_timeout(worker, BW_ST_CONN_CLIENT_MAPPED, 10);
 
-	LOGW(worker, "Rx RSPRO connectClientReq(T=%lu, N='%s', SW='%s', VER='%s')\n",
-		cid->type, cid->name.buf, cid->software.buf, cid->swVersion.buf);
-	/* FIXME: store somewhere? */
-
-	if (worker->state != BW_ST_CONN_WAIT_ID) {
-		LOGW(worker, "Unexpected connectClientReq\n");
-		res = ResultCode_illegalClientId;
-		rc = -102;
-		goto respond_and_err;
-	}
-
-	if (!pdu->msg.choice.connectClientReq.clientSlot) {
-		LOGW(worker, "missing clientID, aborting\n");
-		res = ResultCode_illegalClientId;
-		rc = -103;
-		goto respond_and_err;
-	}
-	worker->client.clslot.client_id = pdu->msg.choice.connectClientReq.clientSlot->clientId;
-	worker->client.clslot.slot_nr = pdu->msg.choice.connectClientReq.clientSlot->slotNr;
-	worker_set_state(worker, BW_ST_CONN_CLIENT, false);
-
-	if (worker_try_slotmap(worker) >= 0)
+	if (worker_open_card(worker) >= 0)
 		res = ResultCode_ok;
 	else
 		res = ResultCode_cardNotPresent;
@@ -342,13 +314,6 @@ static int worker_handle_connectClientReq(struct bankd_worker *worker, const Rsp
 	if (res == ResultCode_ok)
 		rc = worker_send_atr(worker);
 
-	return rc;
-
-respond_and_err:
-	if (res) {
-		resp = rspro_gen_ConnectClientRes(&worker->bankd->comp_id, res);
-		worker_send_rspro(worker, resp);
-	}
 	return rc;
 }
 
@@ -446,14 +411,16 @@ static int worker_handle_clientSlotStatusInd(struct bankd_worker *worker, const 
 	return rc;
 }
 
-/* handle one incoming RSPRO message from a client inside a worker thread */
+/* handle one incoming RSPRO message from a client inside a worker process */
 static int worker_handle_rspro(struct bankd_worker *worker, const RsproPDU_t *pdu)
 {
 	int rc = -100;
 
 	switch (pdu->msg.present) {
 	case RsproPDUchoice_PR_connectClientReq:
-		rc = worker_handle_connectClientReq(worker, pdu);
+		/* already handled by the main process before spawning us */
+		LOGW(worker, "Unexpected connectClientReq\n");
+		rc = -102;
 		break;
 	case RsproPDUchoice_PR_tpduModemToCard:
 		rc = worker_handle_tpduModemToCard(worker, pdu);
@@ -475,16 +442,6 @@ static int worker_handle_rspro(struct bankd_worker *worker, const RsproPDU_t *pd
 	return rc;
 }
 
-static int wait_for_fd_or_timeout(int fd, unsigned int timeout_secs)
-{
-	struct timeval tout = { timeout_secs, 0 };
-	fd_set readset;
-
-	FD_ZERO(&readset);
-	FD_SET(fd, &readset);
-	return select(fd + 1, &readset, NULL, NULL, timeout_secs ? &tout : NULL);
-}
-
 /* body of the main transceive loop */
 static int worker_transceive_loop(struct bankd_worker *worker)
 {
@@ -496,22 +453,16 @@ static int worker_transceive_loop(struct bankd_worker *worker)
 	RsproPDU_t *pdu = NULL;
 
 restart_wait:
-	rc = wait_for_fd_or_timeout(worker->client.fd, worker->timeout);
+	rc = wait_for_client_or_timeout(worker, worker->timeout);
 	if (rc == -1 && errno == EINTR) {
-		if (worker->state == BW_ST_CONN_CLIENT_UNMAPPED)
-			return -23;
-		else
-			worker_try_slotmap(worker);
+		if (g_terminate)
+			return WORKER_RC_TERMINATED;
 		goto restart_wait;
 	} else if (rc < 0)
 		return rc;
 	else if (rc == 0) {
 		/* TIMEOUT case */
 		switch (worker->state) {
-		case BW_ST_CONN_CLIENT_WAIT_MAP:
-			/* re-check if mapping exists meanwhile? */
-			rc = worker_try_slotmap(worker);
-			break;
 		case BW_ST_CONN_CLIENT_MAPPED:
 			/* re-check if reader/card can be opened meanwhile? */
 			rc = worker_open_card(worker);
@@ -546,7 +497,7 @@ restart_wait:
 		case IPAC_MSGT_PING:
 			return ipa_ccm_send_pong(worker->client.fd);
 		case IPAC_MSGT_ID_ACK:
-			return ipa_ccm_send_id_ack(g_worker->client.fd);
+			return ipa_ccm_send_id_ack(worker->client.fd);
 		default:
 			LOGW(worker, "IPA CCM 0x%02x not implemented yet\n", hh->data[0]);
 			break;
@@ -601,86 +552,200 @@ static int worker_client_addrstr(char *out, unsigned int outlen, const struct ba
 	return 0;
 }
 
-/* worker thread main function */
-void *worker_main(void *arg)
+static int parse_slot(const char *str, uint16_t *a, uint16_t *b)
 {
-	void *top_ctx;
+	unsigned int x, y;
+	char c;
+
+	if (sscanf(str, "%u:%u%c", &x, &y, &c) != 2 || x > 0xffff || y > 0xffff)
+		return -EINVAL;
+	*a = x;
+	*b = y;
+	return 0;
+}
+
+/* worker process main function, called from main() for 'osmo-remsim-bankd --worker ...' */
+int bankd_worker_main(int argc, char **argv)
+{
+	struct bankd_worker *worker;
+	struct sigaction sa;
+	char hostname[256];
+	char buf[128];
+	void *tall_ctx;
 	int rc;
 
-	g_worker = (struct bankd_worker *) arg;
+	tall_ctx = talloc_named_const(NULL, 0, "bankd-worker");
+	OSMO_ASSERT(tall_ctx);
+	talloc_asn1_ctx = talloc_named_const(tall_ctx, 0, "asn1");
 
-	worker_set_state(g_worker, BW_ST_INIT, false);
+	osmo_init_logging2(tall_ctx, &log_info);
+	log_set_print_level(osmo_stderr_target, 1);
+	log_set_print_category(osmo_stderr_target, 1);
+	log_set_print_category_hex(osmo_stderr_target, 0);
+	log_set_print_tid(osmo_stderr_target, 1);
 
-	/* not permitted in multithreaded environment */
-	talloc_disable_null_tracking();
-	g_worker->tall_ctx = talloc_named_const(NULL, 0, "top");
-	talloc_asn1_ctx = talloc_named_const(g_worker->tall_ctx, 0, "asn1");
+	g_bankd = talloc_zero(tall_ctx, struct bankd);
+	OSMO_ASSERT(g_bankd);
+	INIT_LLIST_HEAD(&g_bankd->clients);
+	INIT_LLIST_HEAD(&g_bankd->pcsc_slot_names);
+	g_bankd->cfg.gsmtap_slot = -1;
 
-	/* set the thread name */
-	g_worker->name = talloc_asprintf(g_worker->tall_ctx, "bankd-worker(%u)", g_worker->num);
-	pthread_setname_np(pthread_self(), g_worker->name);
+	if (gethostname(hostname, sizeof(hostname)) < 0)
+		OSMO_STRLCPY_ARRAY(hostname, "unknown");
+	g_bankd->comp_id.type = ComponentType_remsimBankd;
+	OSMO_STRLCPY_ARRAY(g_bankd->comp_id.name, hostname);
+	OSMO_STRLCPY_ARRAY(g_bankd->comp_id.software, "remsim-bankd");
+	OSMO_STRLCPY_ARRAY(g_bankd->comp_id.sw_version, PACKAGE_VERSION);
 
-	/* push cleanup helper */
-	pthread_cleanup_push(&worker_cleanup, g_worker);
+	worker = talloc_zero(tall_ctx, struct bankd_worker);
+	OSMO_ASSERT(worker);
+	worker->bankd = g_bankd;
+	worker->tall_ctx = tall_ctx;
+	worker->ops = &pcsc_driver_ops;
+	worker->last_vccPresent = true; /* allow cold reset should first indication be false */
+	worker->last_resetActive = false; /* allow warm reset should first indication be true */
+	worker->client.fd = BANKD_WORKER_CLIENT_FD;
+	worker->slot.bank_id = 0xffff;
+	worker->slot.slot_nr = 0xffff;
+	g_worker = worker;
 
-	g_worker->slot.bank_id = 0xffff;
-	g_worker->slot.slot_nr = 0xffff;
-
-	/* we continuously perform the same loop here, recycling the worker thread
-	 * once the client connection is gone or we have some trouble with the card/reader */
+	/* parse the arguments given to us by the main process */
 	while (1) {
-		char buf[128];
+		int option_index = 0, c;
+		static const struct option long_options[] = {
+			{ "worker", 0, 0, 'W' },
+			{ "bank-slot", 1, 0, 'B' },
+			{ "client-slot", 1, 0, 'C' },
+			{ "reader", 1, 0, 'R' },
+			{ "debug", 1, 0, 'd' },
+			{ "permit-shared-pcsc", 0, 0, 's' },
+			{ "gsmtap-ip", 1, 0, 'g' },
+			{ "gsmtap-slot", 1, 0, 'G' },
+			{ "disable-color", 0, 0, 'L' },
+			{ "timestamp", 0, 0, 'T' },
+			{ "log-level", 1, 0, 'e' },
+			{ 0, 0, 0, 0 }
+		};
 
-		g_worker->client.peer_addr_len = sizeof(g_worker->client.peer_addr);
+		c = getopt_long(argc, argv, "", long_options, &option_index);
+		if (c == -1)
+			break;
 
-		worker_set_state(g_worker, BW_ST_ACCEPTING, false);
-		/* first wait for an incoming TCP connection */
-		rc = accept(g_worker->bankd->accept_fd, (struct sockaddr *) &g_worker->client.peer_addr,
-			    &g_worker->client.peer_addr_len);
-		if (rc < 0) {
-			continue;
-		}
-		g_worker->client.fd = rc;
-		worker_client_addrstr(buf, sizeof(buf), g_worker);
-		LOGW(g_worker, "Accepted connection from %s\n", buf);
-		worker_set_state(g_worker, BW_ST_CONN_WAIT_ID, false);
-
-		/* run the main worker transceive loop body until there was some error */
-		while (1) {
-			rc = worker_transceive_loop(g_worker);
-			if (rc < 0)
-				break;
-			if (g_worker->state == BW_ST_CONN_CLIENT_UNMAPPED)
-				break;
-		}
-
-		if (rc == -23)
-			LOGW(g_worker, "Client unmapped: Cleaning up state\n");
-		else
-			LOGW(g_worker, "Error %d occurred: Cleaning up state\n", rc);
-
-		/* clean-up: reset to sane state */
-		memset(&g_worker->card, 0, sizeof(g_worker->card));
-		g_worker->ops->cleanup(g_worker);
-		if (g_worker->reader.name)
-			g_worker->reader.name = NULL;
-		if (g_worker->client.fd >= 0)
-			close(g_worker->client.fd);
-		memset(&g_worker->client.peer_addr, 0, sizeof(g_worker->client.peer_addr));
-		g_worker->client.fd = -1;
-		if (g_worker->state >= BW_ST_CONN_CLIENT_MAPPED) {
-			struct slot_mapping *slmap;
-			slmap = slotmap_by_client(g_worker->bankd->slotmaps, &g_worker->client.clslot);
-			if (slmap) {
-				g_worker->slot.bank_id = 0xffff;
-				g_worker->slot.slot_nr = 0xffff;
-				worker_set_state(g_worker, BW_ST_CONN_CLIENT_UNMAPPED, true);
+		switch (c) {
+		case 'W':
+			break;
+		case 'B':
+			if (parse_slot(optarg, &worker->slot.bank_id, &worker->slot.slot_nr) < 0) {
+				fprintf(stderr, "Invalid bank slot '%s'\n", optarg);
+				exit(2);
 			}
+			break;
+		case 'C':
+			if (parse_slot(optarg, &worker->client.clslot.client_id,
+				       &worker->client.clslot.slot_nr) < 0) {
+				fprintf(stderr, "Invalid client slot '%s'\n", optarg);
+				exit(2);
+			}
+			break;
+		case 'R':
+			worker->reader.name = talloc_strdup(tall_ctx, optarg);
+			break;
+		case 'd':
+			log_parse_category_mask(osmo_stderr_target, optarg);
+			break;
+		case 's':
+			g_bankd->cfg.permit_shared_pcsc = true;
+			break;
+		case 'g':
+			g_bankd->cfg.gsmtap_host = talloc_strdup(g_bankd, optarg);
+			break;
+		case 'G':
+			g_bankd->cfg.gsmtap_slot = atoi(optarg);
+			break;
+		case 'L':
+			log_set_use_color(osmo_stderr_target, 0);
+			break;
+		case 'T':
+			log_set_print_timestamp(osmo_stderr_target, 1);
+			break;
+		case 'e':
+			log_set_log_level(osmo_stderr_target, atoi(optarg));
+			break;
+		default:
+			exit(2);
 		}
-		g_worker->client.clslot.client_id = g_worker->client.clslot.slot_nr = 0;
 	}
 
-	pthread_cleanup_pop(1);
-	talloc_free(top_ctx);
-	pthread_exit(NULL);
+	if (!worker->reader.name || worker->slot.bank_id == 0xffff) {
+		fprintf(stderr, "Worker process started without bank slot or reader name\n");
+		exit(2);
+	}
+
+	worker->num = worker->slot.slot_nr;
+	worker->name = talloc_asprintf(tall_ctx, "bankd-worker(B%u:%u)",
+				       worker->slot.bank_id, worker->slot.slot_nr);
+	/* set the process name, as visible in ps/top (truncated to 15 characters) */
+	snprintf(buf, sizeof(buf), "bankd-w%u:%u", worker->slot.bank_id, worker->slot.slot_nr);
+	prctl(PR_SET_NAME, buf, 0, 0, 0);
+
+	/* install signal handlers; SIGTERM without SA_RESTART, so that blocking
+	 * select()/recv() calls return EINTR and we can terminate gracefully */
+	memset(&sa, 0, sizeof(sa));
+	sigemptyset(&sa.sa_mask);
+	sa.sa_handler = handle_sig_term;
+	sigaction(SIGTERM, &sa, NULL);
+	sa.sa_handler = handle_sig_usr1;
+	sigaction(SIGUSR1, &sa, NULL);
+	sa.sa_handler = SIG_IGN;
+	sigaction(SIGPIPE, &sa, NULL);
+
+	/* the main process has started us with these signals blocked */
+	sigemptyset(&sa.sa_mask);
+	sigaddset(&sa.sa_mask, SIGTERM);
+	sigaddset(&sa.sa_mask, SIGUSR1);
+	sigprocmask(SIG_UNBLOCK, &sa.sa_mask, NULL);
+
+	/* initialize gsmtap, if required */
+	if (g_bankd->cfg.gsmtap_host) {
+		rc = bankd_gsmtap_init(g_bankd->cfg.gsmtap_host);
+		if (rc < 0) {
+			LOGW(worker, "Unable to open GSMTAP, continuing without it\n");
+			g_bankd->cfg.gsmtap_host = NULL;
+		}
+	}
+
+	worker->client.peer_addr_len = sizeof(worker->client.peer_addr);
+	if (getpeername(worker->client.fd, (struct sockaddr *) &worker->client.peer_addr,
+			&worker->client.peer_addr_len) < 0) {
+		LOGW(worker, "Unable to get client address, invalid client fd? (%s)\n", strerror(errno));
+		exit(1);
+	}
+	worker_client_addrstr(buf, sizeof(buf), worker);
+	LOGW(worker, "Worker started for client C(%u:%u) at %s, reader '%s'\n",
+	     worker->client.clslot.client_id, worker->client.clslot.slot_nr, buf, worker->reader.name);
+
+	/* open the card and respond to the client's connectClientReq */
+	rc = g_terminate ? WORKER_RC_TERMINATED : worker_handle_connect(worker);
+
+	/* run the main worker transceive loop body until there was some error */
+	while (rc >= 0) {
+		if (g_terminate) {
+			rc = WORKER_RC_TERMINATED;
+			break;
+		}
+		rc = worker_transceive_loop(worker);
+	}
+
+	if (rc == WORKER_RC_TERMINATED)
+		LOGW(worker, "Terminated by main process: Cleaning up state\n");
+	else if (rc == WORKER_RC_DISCONNECTED)
+		LOGW(worker, "Client disconnected: Cleaning up state\n");
+	else
+		LOGW(worker, "Error %d occurred: Cleaning up state\n", rc);
+
+	/* clean-up */
+	worker->ops->cleanup(worker);
+	close(worker->client.fd);
+
+	exit(rc == WORKER_RC_TERMINATED || rc == WORKER_RC_DISCONNECTED ? 0 : 1);
 }
