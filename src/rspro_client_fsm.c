@@ -236,10 +236,8 @@ static int srvc_read_cb(struct osmo_stream_cli *cli, int res, struct msgb *msg)
 		OSMO_ASSERT(msgb_l2len(msg) > 0);
 		uint8_t msg_type = msg->l2h[0];
 		rc = _ipaccess_bts_handle_ccm(srvc->conn, srvc, msg);
-		if (rc < 0) {
-			msgb_free(msg);
+		if (rc < 0)
 			break;
-		}
 		switch (msg_type) {
 		case IPAC_MSGT_PONG:
 			osmo_ipa_ka_fsm_pong_received(srvc->ka_fi);
