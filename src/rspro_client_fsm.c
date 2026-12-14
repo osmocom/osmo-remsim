@@ -233,7 +233,10 @@ static int srvc_read_cb(struct osmo_stream_cli *cli, int res, struct msgb *msg)
 
 	switch (ipa_proto) {
 	case IPAC_PROTO_IPACCESS:
-		OSMO_ASSERT(msgb_l2len(msg) > 0);
+		if (msgb_l2len(msg) < 1) {
+			LOGPFSML(srvc->fi, LOGL_ERROR, "Rx IPA CCM message without payload\n");
+			goto err;
+		}
 		uint8_t msg_type = msg->l2h[0];
 		rc = _ipaccess_bts_handle_ccm(srvc->conn, srvc, msg);
 		if (rc < 0)

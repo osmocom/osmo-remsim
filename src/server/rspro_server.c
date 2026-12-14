@@ -722,7 +722,10 @@ static int _ipa_srv_conn_ccm(struct rspro_client_conn *conn, struct msgb *msg)
 	char *unitid;
 	int len, ret;
 
-	OSMO_ASSERT(msgb_l2len(msg) > 0);
+	if (msgb_l2len(msg) < 1) {
+		LOGPFSML(conn->fi, LOGL_ERROR, "Rx IPA CCM message without payload\n");
+		goto err;
+	}
 	msg_type = msg->l2h[0];
 
 	switch (msg_type) {
