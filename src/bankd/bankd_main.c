@@ -1022,6 +1022,10 @@ restart_wait:
 	}
 
 	if (hh->proto == IPAC_PROTO_IPACCESS) {
+		if (data_len < 1) {
+			LOGW(worker, "Received IPA CCM message without payload\n");
+			return -5;
+		}
 		switch (hh->data[0]) {
 		case IPAC_MSGT_PING:
 			return ipa_ccm_send_pong(worker->client.fd);
