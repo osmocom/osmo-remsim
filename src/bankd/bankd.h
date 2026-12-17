@@ -26,7 +26,20 @@ extern struct value_string worker_state_names[];
 /* file descriptor number of the client connection in a worker process */
 #define BANKD_WORKER_CLIENT_FD	3
 
+/* exit status of a worker process, evaluated by the main process */
+enum bankd_worker_exit_status {
+	/* orderly termination, the card was opened */
+	BW_EXIT_OK		= 0,
+	/* some error occurred */
+	BW_EXIT_ERROR		= 1,
+	/* invalid command line arguments */
+	BW_EXIT_USAGE		= 2,
+	/* orderly termination, but the card could not be opened */
+	BW_EXIT_NO_CARD		= 3,
+};
+
 struct bankd;
+struct bankd_slot_state;
 
 enum bankd_worker_state {
 	/* TCP established, client has identified itself, mapping exists */
@@ -121,10 +134,15 @@ struct bankd {
 	/* list of client connections (struct bankd_client) */
 	struct llist_head clients;
 
+	/* state of each bank slot (array of srvc.bankd.num_slots elements) */
+	struct bankd_slot_state *slots;
+
 	struct llist_head pcsc_slot_names;
 
 	struct {
 		bool permit_shared_pcsc;
+		/* maximum duration (seconds) of a PC/SC operation, 0 to disable */
+		int pcsc_timeout;
 		char *gsmtap_host;
 		int gsmtap_slot;
 		/* logging related options, to be passed on to worker processes */

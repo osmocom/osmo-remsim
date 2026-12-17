@@ -25,6 +25,7 @@
 #include <signal.h>
 #include <unistd.h>
 #include <errno.h>
+#include <time.h>
 #include <getopt.h>
 #include <fcntl.h>
 
@@ -73,6 +74,14 @@ static char g_hostname[256];
 #define CLIENT_ID_TIMEOUT	10
 /* Time (in seconds) for which we stop accepting connections if accept() fails. */
 #define ACCEPT_RETRY_TIMEOUT	1
+/* Default for the maximum duration (in seconds) of a PC/SC operation. */
+#define PCSC_TIMEOUT_DEFAULT	30
+/* Time (in seconds) for which a bank slot is not used after its worker process got stuck and had
+ * to be killed.  Doubled each time this happens again, up to the given maximum.  Retrying at a high
+ * rate would be harmful: for each killed worker, pcscd may keep a thread which is still waiting for
+ * the reader, and once it has too many of them (200 by default), it refuses all new clients. */
+#define SLOT_BACKOFF_MIN	10
+#define SLOT_BACKOFF_MAX	3600
 
 /***********************************************************************
 * client connections, as seen by the main process
@@ -119,8 +128,20 @@ struct bankd_client {
 	struct bank_slot bslot;
 	/* PID of the worker process (valid in BC_ST_WORKER) */
 	pid_t pid;
+	/* when the worker process was spawned (see monotonic_secs()) */
+	time_t worker_start;
 	/* whether we have already asked the worker process to terminate */
 	bool term_sent;
+	/* whether the worker process did not react and we had to kill it */
+	bool kill_sent;
+};
+
+/* state of a bank slot, regardless of whether there is a worker process or not */
+struct bankd_slot_state {
+	/* most recent back-off period in seconds; 0 if the reader is considered to be fine */
+	unsigned int backoff;
+	/* do not spawn a worker process before this point in time (see monotonic_secs()) */
+	time_t backoff_until;
 };
 
 #define LOGBC(bc, lvl, fmt, args...) \
@@ -129,6 +150,14 @@ struct bankd_client {
 	     get_value_string(bankd_client_state_names, (bc)->state), ## args)
 
 static void bankd_client_dispatch(struct bankd_client *bc);
+
+static time_t monotonic_secs(void)
+{
+	struct timespec ts;
+
+	OSMO_ASSERT(osmo_clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+	return ts.tv_sec;
+}
 
 static void bankd_client_set_state(struct bankd_client *bc, enum bankd_client_state state)
 {
@@ -254,6 +283,7 @@ static void bankd_client_timer_cb(void *data)
 		LOGBC(bc, LOGL_ERROR, "Worker process %d did not terminate within %us, killing it\n",
 		      (int) bc->pid, WORKER_TERM_TIMEOUT);
 		kill(bc->pid, SIGKILL);
+		bc->kill_sent = true;
 		break;
 	case BC_ST_WAIT_ID:
 		LOGBC(bc, LOGL_NOTICE, "Client did not identify itself within %us, closing connection\n",
@@ -482,6 +512,7 @@ static pid_t bankd_spawn_worker(struct bankd *bankd, int fd, const struct bank_s
 				const struct client_slot *cs, const char *reader)
 {
 	char bs_str[16], cs_str[16], gsmtap_slot_str[16], log_level_str[16];
+	char pcsc_timeout_str[16];
 	const char *argv[24];
 	unsigned int argc = 0;
 	pid_t ppid = getpid();
@@ -492,6 +523,7 @@ static pid_t bankd_spawn_worker(struct bankd *bankd, int fd, const struct bank_s
 	snprintf(bs_str, sizeof(bs_str), "%u:%u", bs->bank_id, bs->slot_nr);
 	snprintf(cs_str, sizeof(cs_str), "%u:%u", cs->client_id, cs->slot_nr);
 	snprintf(gsmtap_slot_str, sizeof(gsmtap_slot_str), "%d", bankd->cfg.gsmtap_slot);
+	snprintf(pcsc_timeout_str, sizeof(pcsc_timeout_str), "%d", bankd->cfg.pcsc_timeout);
 	snprintf(log_level_str, sizeof(log_level_str), "%d", bankd->cfg.log_level);
 
 	argv[argc++] = "osmo-remsim-bankd";
@@ -502,6 +534,8 @@ static pid_t bankd_spawn_worker(struct bankd *bankd, int fd, const struct bank_s
 	argv[argc++] = cs_str;
 	argv[argc++] = "--reader";
 	argv[argc++] = reader;
+	argv[argc++] = "--pcsc-timeout";
+	argv[argc++] = pcsc_timeout_str;
 	if (bankd->cfg.permit_shared_pcsc)
 		argv[argc++] = "--permit-shared-pcsc";
 	if (bankd->cfg.gsmtap_host) {
@@ -576,12 +610,39 @@ static bool bankd_bank_slot_busy(struct bankd *bankd, const struct bank_slot *bs
 	return true;
 }
 
+static struct bankd_slot_state *bankd_slot_state(struct bankd *bankd, const struct bank_slot *bs)
+{
+	/* guaranteed by bankd_srvc_handle_rx(), which rejects all other mappings */
+	OSMO_ASSERT(bs->slot_nr < bankd->srvc.bankd.num_slots);
+	return &bankd->slots[bs->slot_nr];
+}
+
+/* the worker process of the given client got stuck and had to be killed: leave the slot alone for a while */
+static void bankd_slot_backoff_start(struct bankd_client *bc)
+{
+	struct bankd_slot_state *ss = bankd_slot_state(bc->bankd, &bc->bslot);
+	time_t now = monotonic_secs();
+
+	/* start over if the reader has been working for a long time since the last incident */
+	if (now - bc->worker_start > SLOT_BACKOFF_MAX)
+		ss->backoff = 0;
+
+	ss->backoff = ss->backoff ? OSMO_MIN(ss->backoff * 2, SLOT_BACKOFF_MAX) : SLOT_BACKOFF_MIN;
+	ss->backoff_until = now + ss->backoff;
+
+	LOGBC(bc, LOGL_ERROR, "Worker process %d was stuck, the reader of B%u:%u is not responding? "
+	      "Not using this bank slot for %us\n", (int) bc->pid, bc->bslot.bank_id, bc->bslot.slot_nr,
+	      ss->backoff);
+}
+
 /* try to hand over the (identified) client connection to a new worker process */
 static void bankd_client_dispatch(struct bankd_client *bc)
 {
 	struct bankd *bankd = bc->bankd;
+	struct bankd_slot_state *ss;
 	struct slot_mapping *map;
 	const char *reader;
+	time_t now;
 	pid_t pid;
 
 	OSMO_ASSERT(bc->state == BC_ST_WAIT_ID || bc->state == BC_ST_WAIT_SLOT);
@@ -612,6 +673,15 @@ static void bankd_client_dispatch(struct bankd_client *bc)
 		return;
 	}
 
+	ss = bankd_slot_state(bankd, &bc->bslot);
+	now = monotonic_secs();
+	if (now < ss->backoff_until) {
+		LOGBC(bc, LOGL_INFO, "Bank slot B%u:%u is not used for another %us, as its reader was not "
+		      "responding\n", bc->bslot.bank_id, bc->bslot.slot_nr, (unsigned int) (ss->backoff_until - now));
+		bankd_client_reject(bc, ResultCode_cardNotPresent);
+		return;
+	}
+
 	/* We must not hand over the connection in the middle of an IPA message; we'll be called
 	 * again once the message has been received completely (see bankd_client_read_cb()). */
 	if (bc->rx_msg) {
@@ -629,6 +699,7 @@ static void bankd_client_dispatch(struct bankd_client *bc)
 	LOGBC(bc, LOGL_INFO, "Handing over to worker process %d for B%u:%u (reader '%s')\n",
 	      (int) pid, bc->bslot.bank_id, bc->bslot.slot_nr, reader);
 	bc->pid = pid;
+	bc->worker_start = now;
 	bankd_client_set_state(bc, BC_ST_WORKER);
 
 	/* the connection is now owned by the worker process */
@@ -662,12 +733,19 @@ static void bankd_reap_workers(struct bankd *bankd)
 		}
 
 		if (WIFEXITED(status)) {
-			LOGBC(bc, WEXITSTATUS(status) ? LOGL_NOTICE : LOGL_INFO,
-			      "Worker process %d exited with status %d\n", (int) pid, WEXITSTATUS(status));
+			int rc = WEXITSTATUS(status);
+			LOGBC(bc, rc == BW_EXIT_OK || rc == BW_EXIT_NO_CARD ? LOGL_INFO : LOGL_NOTICE,
+			      "Worker process %d exited with status %d\n", (int) pid, rc);
+			/* the card was opened and the worker didn't get stuck: the reader is fine (again) */
+			if (rc == BW_EXIT_OK)
+				bankd_slot_state(bankd, &bc->bslot)->backoff = 0;
 		} else if (WIFSIGNALED(status)) {
 			int sig = WTERMSIG(status);
 			LOGBC(bc, bc->term_sent ? LOGL_NOTICE : LOGL_ERROR,
 			      "Worker process %d killed by signal %d (%s)\n", (int) pid, sig, strsignal(sig));
+			/* either its own watchdog has expired, or it didn't react to SIGTERM */
+			if (sig == SIGALRM || (sig == SIGKILL && bc->kill_sent))
+				bankd_slot_backoff_start(bc);
 		}
 
 		bankd_client_free(bc);
@@ -742,6 +820,7 @@ static void bankd_init(struct bankd *bankd)
 	INIT_LLIST_HEAD(&bankd->pcsc_slot_names);
 
 	bankd->cfg.permit_shared_pcsc = false;
+	bankd->cfg.pcsc_timeout = PCSC_TIMEOUT_DEFAULT;
 	bankd->cfg.gsmtap_host = NULL;
 	bankd->cfg.gsmtap_slot = -1;
 	bankd->cfg.log_level = -1;
@@ -902,6 +981,8 @@ static void printf_help(FILE *out)
 "  -P --bind-port <1-65535>		Local TCP port to bind for incoming client\n"
 "                               connections (default: 9999)\n"
 "  -s --permit-shared-pcsc      Permit SHARED access to PC/SC readers (default: exclusive)\n"
+"  -t --pcsc-timeout <0-3600>   Kill a worker process if a PC/SC operation takes longer than\n"
+"                               this many seconds; 0 to disable (default: 30)\n"
 "  -g --gsmtap-ip A.B.C.D       Enable GSMTAP and send APDU traces to given IP\n"
 "  -G --gsmtap-slot <0-1023>    Limit tracing to given bank slot, only (default: all slots)\n"
 "  -L --disable-color           Disable colors for logging to stderr\n"
@@ -929,6 +1010,7 @@ static void handle_options(int argc, char **argv)
 			{ "bind-ip", 1, 0, 'I' },
 			{ "bind-port", 1, 0, 'P' },
 			{ "permit-shared-pcsc", 0, 0, 's' },
+			{ "pcsc-timeout", 1, 0, 't' },
 			{ "gsmtap-ip", 1, 0, 'g' },
 			{ "gsmtap-slot", 1, 0, 'G' },
 			{ "disable-color", 0, 0, 'L' },
@@ -937,7 +1019,7 @@ static void handle_options(int argc, char **argv)
 			{ 0, 0, 0, 0 }
 		};
 
-		c = getopt_long(argc, argv, "hVd:i:p:b:n:N:I:P:sg:G:LTe:", long_options, &option_index);
+		c = getopt_long(argc, argv, "hVd:i:p:b:n:N:I:P:st:g:G:LTe:", long_options, &option_index);
 		if (c == -1)
 			break;
 
@@ -977,6 +1059,12 @@ static void handle_options(int argc, char **argv)
 			break;
 		case 's':
 			g_bankd->cfg.permit_shared_pcsc = true;
+			break;
+		case 't':
+			if (osmo_str_to_int(&g_bankd->cfg.pcsc_timeout, optarg, 10, 0, 3600) < 0) {
+				fprintf(stderr, "Invalid PC/SC timeout '%s'\n", optarg);
+				exit(2);
+			}
 			break;
 		case 'g':
 			g_bankd->cfg.gsmtap_host = optarg;
@@ -1047,6 +1135,9 @@ int main(int argc, char **argv)
 		printf_help(stderr);
 		exit(2);
 	}
+
+	g_bankd->slots = talloc_zero_array(g_bankd, struct bankd_slot_state, srvc->bankd.num_slots);
+	OSMO_ASSERT(g_bankd->slots);
 
 	signal(SIGPIPE, SIG_IGN);
 

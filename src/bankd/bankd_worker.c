@@ -109,6 +109,58 @@ static void handle_sig_term(int sig)
 	alarm(WORKER_EXIT_TIMEOUT);
 }
 
+/* (Re-)start the watchdog timer, or stop it if 'timeout_secs' is 0.  There is no SIGALRM handler,
+ * so the kernel terminates this process if the timer expires: that's the only way to get out of a
+ * PC/SC call that never returns.  The main process finds out about the reason when reaping us. */
+static void worker_watchdog_set(unsigned int timeout_secs)
+{
+	alarm(timeout_secs);
+	/* There is only one such timer per process: do not postpone (or cancel) the one started by
+	 * handle_sig_term().  If SIGTERM is received after this check, the handler overrides ours. */
+	if (g_terminate)
+		alarm(WORKER_EXIT_TIMEOUT);
+}
+
+/* Wrappers for the driver operations, all of which may block forever */
+
+static int worker_drv_open_card(struct bankd_worker *worker)
+{
+	int rc;
+
+	worker_watchdog_set(worker->bankd->cfg.pcsc_timeout);
+	rc = worker->ops->open_card(worker);
+	worker_watchdog_set(0);
+	return rc;
+}
+
+static int worker_drv_reset_card(struct bankd_worker *worker, bool cold_reset)
+{
+	int rc;
+
+	worker_watchdog_set(worker->bankd->cfg.pcsc_timeout);
+	rc = worker->ops->reset_card(worker, cold_reset);
+	worker_watchdog_set(0);
+	return rc;
+}
+
+static int worker_drv_transceive(struct bankd_worker *worker, const uint8_t *out, size_t out_len,
+				 uint8_t *in, size_t *in_len)
+{
+	int rc;
+
+	worker_watchdog_set(worker->bankd->cfg.pcsc_timeout);
+	rc = worker->ops->transceive(worker, out, out_len, in, in_len);
+	worker_watchdog_set(0);
+	return rc;
+}
+
+static void worker_drv_cleanup(struct bankd_worker *worker)
+{
+	worker_watchdog_set(worker->bankd->cfg.pcsc_timeout);
+	worker->ops->cleanup(worker);
+	worker_watchdog_set(0);
+}
+
 /* signal handler for receiving SIGUSR1 (forwarded by the main process) */
 static void handle_sig_usr1(int sig)
 {
@@ -125,7 +177,7 @@ static int worker_open_card(struct bankd_worker *worker)
 	OSMO_ASSERT(worker->state == BW_ST_CONN_CLIENT_MAPPED);
 	OSMO_ASSERT(worker->reader.name);
 
-	rc = worker->ops->open_card(worker);
+	rc = worker_drv_open_card(worker);
 	if (rc < 0)
 		return rc;
 
@@ -355,8 +407,8 @@ static int worker_handle_tpduModemToCard(struct bankd_worker *worker, const Rspr
 		return -107;
 	}
 
-	rc = worker->ops->transceive(worker, mdm2sim->data.buf, mdm2sim->data.size,
-				     rx_buf, &rx_buf_len);
+	rc = worker_drv_transceive(worker, mdm2sim->data.buf, mdm2sim->data.size,
+				   rx_buf, &rx_buf_len);
 	if (rc < 0)
 		return rc;
 
@@ -392,12 +444,12 @@ static int worker_handle_clientSlotStatusInd(struct bankd_worker *worker, const 
 
 		if (worker->last_vccPresent) {
 			/* falling edge detected on VCC; perform cold reset */
-			rc = worker->ops->reset_card(worker, true);
+			rc = worker_drv_reset_card(worker, true);
 		}
 	} else if (sps->resetActive) {
 		if (!worker->last_resetActive) {
 			/* VCC is present (or not reported) and rising edge detected on reset; perform warm reset */
-			rc = worker->ops->reset_card(worker, false);
+			rc = worker_drv_reset_card(worker, false);
 		}
 	}
 
@@ -572,6 +624,7 @@ int bankd_worker_main(int argc, char **argv)
 	char hostname[256];
 	char buf[128];
 	void *tall_ctx;
+	bool card_opened;
 	int rc;
 
 	tall_ctx = talloc_named_const(NULL, 0, "bankd-worker");
@@ -619,6 +672,7 @@ int bankd_worker_main(int argc, char **argv)
 			{ "reader", 1, 0, 'R' },
 			{ "debug", 1, 0, 'd' },
 			{ "permit-shared-pcsc", 0, 0, 's' },
+			{ "pcsc-timeout", 1, 0, 't' },
 			{ "gsmtap-ip", 1, 0, 'g' },
 			{ "gsmtap-slot", 1, 0, 'G' },
 			{ "disable-color", 0, 0, 'L' },
@@ -637,14 +691,14 @@ int bankd_worker_main(int argc, char **argv)
 		case 'B':
 			if (parse_slot(optarg, &worker->slot.bank_id, &worker->slot.slot_nr) < 0) {
 				fprintf(stderr, "Invalid bank slot '%s'\n", optarg);
-				exit(2);
+				exit(BW_EXIT_USAGE);
 			}
 			break;
 		case 'C':
 			if (parse_slot(optarg, &worker->client.clslot.client_id,
 				       &worker->client.clslot.slot_nr) < 0) {
 				fprintf(stderr, "Invalid client slot '%s'\n", optarg);
-				exit(2);
+				exit(BW_EXIT_USAGE);
 			}
 			break;
 		case 'R':
@@ -655,6 +709,9 @@ int bankd_worker_main(int argc, char **argv)
 			break;
 		case 's':
 			g_bankd->cfg.permit_shared_pcsc = true;
+			break;
+		case 't':
+			g_bankd->cfg.pcsc_timeout = atoi(optarg);
 			break;
 		case 'g':
 			g_bankd->cfg.gsmtap_host = talloc_strdup(g_bankd, optarg);
@@ -672,13 +729,13 @@ int bankd_worker_main(int argc, char **argv)
 			log_set_log_level(osmo_stderr_target, atoi(optarg));
 			break;
 		default:
-			exit(2);
+			exit(BW_EXIT_USAGE);
 		}
 	}
 
 	if (!worker->reader.name || worker->slot.bank_id == 0xffff) {
 		fprintf(stderr, "Worker process started without bank slot or reader name\n");
-		exit(2);
+		exit(BW_EXIT_USAGE);
 	}
 
 	worker->num = worker->slot.slot_nr;
@@ -698,6 +755,9 @@ int bankd_worker_main(int argc, char **argv)
 	sigaction(SIGUSR1, &sa, NULL);
 	sa.sa_handler = SIG_IGN;
 	sigaction(SIGPIPE, &sa, NULL);
+	/* ignored signals are inherited through execv(), but we need this one */
+	sa.sa_handler = SIG_DFL;
+	sigaction(SIGALRM, &sa, NULL);
 
 	/* the main process has started us with these signals blocked */
 	sigemptyset(&sa.sa_mask);
@@ -718,7 +778,7 @@ int bankd_worker_main(int argc, char **argv)
 	if (getpeername(worker->client.fd, (struct sockaddr *) &worker->client.peer_addr,
 			&worker->client.peer_addr_len) < 0) {
 		LOGW(worker, "Unable to get client address, invalid client fd? (%s)\n", strerror(errno));
-		exit(1);
+		exit(BW_EXIT_ERROR);
 	}
 	worker_client_addrstr(buf, sizeof(buf), worker);
 	LOGW(worker, "Worker started for client C(%u:%u) at %s, reader '%s'\n",
@@ -744,8 +804,11 @@ int bankd_worker_main(int argc, char **argv)
 		LOGW(worker, "Error %d occurred: Cleaning up state\n", rc);
 
 	/* clean-up */
-	worker->ops->cleanup(worker);
+	card_opened = worker->state == BW_ST_CONN_CLIENT_MAPPED_CARD;
+	worker_drv_cleanup(worker);
 	close(worker->client.fd);
 
-	exit(rc == WORKER_RC_TERMINATED || rc == WORKER_RC_DISCONNECTED ? 0 : 1);
+	if (rc != WORKER_RC_TERMINATED && rc != WORKER_RC_DISCONNECTED)
+		exit(BW_EXIT_ERROR);
+	exit(card_opened ? BW_EXIT_OK : BW_EXIT_NO_CARD);
 }
