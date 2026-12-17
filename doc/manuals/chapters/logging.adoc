@@ -43,7 +43,7 @@ Below is the list of sub-systems and a table of numerical levels:
 |DRSPRO|RSPRO protocol between bankd, server and client
 |DREST|REST interface of `osmo-remsim-server`
 |DSLOTMAP|slotmap code shared by `osmo-remsim-server` and `osmo-remsim-bankd`
-|DBANKDW|worker threads of `osmo-remsim-bankd`
+|DBANKDW|worker processes of `osmo-remsim-bankd`
 |===
 
 === Example

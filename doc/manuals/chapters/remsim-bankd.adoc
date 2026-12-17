@@ -15,44 +15,74 @@ at any given point in time.
 `osmo-remsim-bankd` implements a RSPRO server, where it listens to
 connections from `osmo-remsim-clients`.
 
-As PC/SC only offers a blocking API, there is one thread per PC/SC slot.
-This thread will perform blocking I/O on the socket towards the client,
-and blocking API calls on PC/SC.
+=== Process model
 
-In terms of thread handling, we do:
+As PC/SC only offers a blocking API, the card I/O is not performed by the main
+process, but by separate worker processes.  There is one worker process per
+client connection, and thus at most one per bank slot (card reader).
 
-* accept() handling in [spare] worker threads
-** this means blocking I/O can be used, as each worker thread only has
-   one TCP connection
-** client identifies itself with client:slot
-** lookup mapping based on client:slot (using mutex for protection)
-** open the reader based on the lookup result
+The main process is single-threaded and uses non-blocking I/O only.  It
 
-The worker threads initially don't have any mapping to a specific
-reader, and that mapping is only established at a later point after the
-client has identified itself.  The advantage is that the entire bankd
-can live without any non-blocking I/O.
+* handles the connection to `osmo-remsim-server` and maintains the list of
+  mappings;
+* accepts connections from `osmo-remsim-clients` and waits for each client to
+  identify itself with its [client,slot];
+* looks up the mapping for that [client,slot], and spawns a worker process which
+  takes over the connection.  If there is no mapping, the client is rejected with
+  result `cardNotPresent`, and is expected to re-connect later on;
+* terminates the worker process if the respective mapping is removed, or if the
+  same client establishes a new connection from the same IP address.  A worker
+  process which does not terminate within 3 seconds gets killed;
+* rejects a client with result `identityInUse` if there already is a connection for
+  the same [client,slot] from a different IP address.
 
-The main thread handles the connection to `osmo-remsim-server`, where it
-can also use non-blocking I/O.  However, re-connection would be
-required, to avoid stalling all banks/cards in the event of a connection
-loss to the server.
+A worker process opens the card reader, and then relays the messages between the
+client and the card, using blocking I/O on both sides.  It terminates once the
+client disconnects, or if an error occurs.
 
-worker threads have the following states:
-* INIT (just started)
-* ACCEPTING (they're blocking in the accept() call on the server socket fd)
-* CONNECTED_WAIT_ID (TCP established, but peer not yet identified itself)
-* CONNECTED_CLIENT (TCP established, client has identified itself, no mapping)
-* CONNECTED_CLIENT_MAPPED (TCP established, client has identified itself, mapping exists)
-* CONNECTED_CLIENT_MAPPED_CARD (TCP established, client identified, mapping exists, card opened)
-* CONNECTED_SERVER (TCP established, server has identified itself)
+The worker processes are visible in the output of `ps -e` or `top` under the name
+`bankd-wB:S`, where `B` is the bank number and `S` is the slot number.  They are
+started by the main process on demand, and must not be started manually.
 
-Once the client disconnects, or any other error occurs (such as card I/O
-errors), the worker thread either returns to INIT state (closing client
-socket and reader), or it terminates.  Termination would mean that the
-main thread would have to do non-blocking join to detect client
-termination and then re-spawn clients, so the "return to INIT state"
-approach seems to make more sense.
+Should a client disappear without closing its connection (e.g. due to a power loss
+or network outage), then this is detected by means of TCP keepalive within 60 seconds.
+The worker process terminates, and the bank slot becomes available again.
+
+[[remsim_bankd_stuck_reader]]
+=== Unresponsive card readers
+
+A PC/SC operation may block forever, for example due to a faulty card reader or a
+problem in its driver.  The design described above makes sure that this affects only the
+bank slot in question, but not the other ones:
+
+* If a PC/SC operation takes longer than the time specified with `--pcsc-timeout`
+  (30 seconds by default), then the worker process gets killed (by signal `SIGALRM`).
+* After a worker process got stuck and had to be killed, `osmo-remsim-bankd` does not
+  use this bank slot for 10 seconds.  This time is doubled each time it happens again,
+  up to 1 hour.  Meanwhile the client is rejected with result `cardNotPresent`.
+* The time is reset to 10 seconds once the reader has been working again, i.e. a worker
+  process was able to open the card and has terminated regularly, or has been running
+  for more than 1 hour.
+
+Such an incident is logged by the main process as follows:
+
+----
+Worker process 4711 was stuck, the reader of B1:3 is not responding? Not using this bank slot for 10s
+----
+
+There is no need to restart `osmo-remsim-bankd` after the problem with the reader has been
+resolved, but it may take up to 1 hour until the bank slot is used again.  Restarting
+`osmo-remsim-bankd` makes it use all bank slots immediately, but also interrupts all
+other clients.
+
+NOTE: For each worker process that was killed, `pcscd` may keep a thread which is still
+waiting for the reader.  Once there are too many of them (200 by default), `pcscd` refuses
+to serve any new clients, including those using other readers.  Due to the increasing delay
+between the attempts, it takes a single unresponsive reader about a week to get there, but
+proportionally less if several readers are affected, e.g. about a day for 8 of them.  A
+persistent problem should not be left unattended.  Restarting `pcscd` gets rid of
+these threads, but interrupts all clients.  Its option `--max-thread` can be used to
+raise the limit.
 
 
 === Running
@@ -61,7 +91,7 @@ approach seems to make more sense.
 
 ==== SYNOPSIS
 
-*osmo-remsim-bankd* [-h] [-V] [-d LOGOPT] -i A.B.C.D [-p <1-65535>] [-b <1-1023>] [-n <1-1023>] [-I A.B.C.D] [-P <1-65535> ]
+*osmo-remsim-bankd* [-h] [-V] [-d LOGOPT] -i A.B.C.D [-p <1-65535>] [-b <1-1023>] [-n <1-1023>] [-I A.B.C.D] [-P <1-65535>] [-s] [-t <0-3600>] [-g A.B.C.D] [-G <0-1023>] [-L] [-T] [-e LOGLEVEL]
 
 ==== OPTIONS
 
@@ -84,7 +114,8 @@ approach seems to make more sense.
   instance operates.  Must be unique among all banks connecting to the
   same `osmo-remsim-server`.
 *-n, --num-slots <1-1023>*::
-  Specify the number of slots that this bankd handles.
+  Specify the number of slots that this bankd handles.  Mappings for slot numbers
+  outside of this range are rejected.
 *-I, --bind-IP A.B.C.D*::
   Specify the local IP address to which the socket for incoming connections
   from `osmo-remsim-clients` is bound to.
@@ -99,6 +130,10 @@ approach seems to make more sense.
   without knowledge of each other, and either of them might modify the card
   state (such as the currently selected file, validated PIN, etc.) in a
   way not expected by the other application.
+*-t, --pcsc-timeout <0-3600>*::
+  Specify the maximum duration of a PC/SC operation in seconds (default: 30).  If
+  an operation takes longer, the respective worker process gets killed, see
+  <<remsim_bankd_stuck_reader>>.  A value of 0 disables this mechanism.
 *-g, --gsmtap-ip A.B.C.D*::
   Enable GSMTAP and send APDU traces to given IP.
 *-G, --gsmtap-slot <0-1023>*::
