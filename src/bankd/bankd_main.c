@@ -34,6 +34,7 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/signalfd.h>
+#include <netinet/tcp.h>
 #include <netdb.h>
 
 #include <osmocom/core/socket.h>
@@ -82,6 +83,14 @@ static char g_hostname[256];
  * the reader, and once it has too many of them (200 by default), it refuses all new clients. */
 #define SLOT_BACKOFF_MIN	10
 #define SLOT_BACKOFF_MAX	3600
+/* TCP keepalive parameters (seconds, seconds, number of probes) for client connections.  A client
+ * sends an IPA PING every 30s, so usually there is no need for the kernel to send any probes. */
+#define CLIENT_TCP_KEEPIDLE	30
+#define CLIENT_TCP_KEEPINTVL	10
+#define CLIENT_TCP_KEEPCNT	3
+/* Maximum time (in milliseconds) for data to remain unacknowledged, see TCP_USER_TIMEOUT in tcp(7).
+ * No keepalive probes are sent in this case, and the default would be more than 15 minutes. */
+#define CLIENT_TCP_USER_TIMEOUT	((CLIENT_TCP_KEEPIDLE + CLIENT_TCP_KEEPINTVL * CLIENT_TCP_KEEPCNT) * 1000)
 
 /***********************************************************************
 * client connections, as seen by the main process
@@ -432,6 +441,31 @@ static int bankd_client_read_cb(struct osmo_fd *ofd, unsigned int what)
 	return 0;
 }
 
+/* Make the kernel detect clients which disappeared without closing the connection (power loss,
+ * network outage, ...).  Otherwise a worker process would occupy its bank slot forever.  These
+ * are properties of the socket, so they remain in effect in the worker process. */
+static void bankd_client_set_keepalive(struct bankd_client *bc, int fd)
+{
+	static const struct {
+		const char *name;
+		int level;
+		int optname;
+		int value;
+	} opts[] = {
+		{ "SO_KEEPALIVE",	SOL_SOCKET,	SO_KEEPALIVE,		1 },
+		{ "TCP_KEEPIDLE",	IPPROTO_TCP,	TCP_KEEPIDLE,		CLIENT_TCP_KEEPIDLE },
+		{ "TCP_KEEPINTVL",	IPPROTO_TCP,	TCP_KEEPINTVL,		CLIENT_TCP_KEEPINTVL },
+		{ "TCP_KEEPCNT",	IPPROTO_TCP,	TCP_KEEPCNT,		CLIENT_TCP_KEEPCNT },
+		{ "TCP_USER_TIMEOUT",	IPPROTO_TCP,	TCP_USER_TIMEOUT,	CLIENT_TCP_USER_TIMEOUT },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(opts); i++) {
+		if (setsockopt(fd, opts[i].level, opts[i].optname, &opts[i].value, sizeof(opts[i].value)) < 0)
+			LOGBC(bc, LOGL_ERROR, "Unable to set %s: %s\n", opts[i].name, strerror(errno));
+	}
+}
+
 static void bankd_accept_timer_cb(void *data)
 {
 	struct bankd *bankd = data;
@@ -470,6 +504,7 @@ static int bankd_accept_cb(struct osmo_fd *ofd, unsigned int what)
 	else
 		bc->name = talloc_strdup(bc, "unknown");
 	osmo_timer_setup(&bc->timer, bankd_client_timer_cb, bc);
+	bankd_client_set_keepalive(bc, fd);
 
 	/* Note: this puts the socket into non-blocking mode.  The worker process uses
 	 * blocking I/O, so bankd_spawn_worker() has to revert this. */

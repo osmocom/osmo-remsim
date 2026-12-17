@@ -221,8 +221,8 @@ static int wait_for_client_or_timeout(struct bankd_worker *worker, unsigned int 
 /* blocking recv of exactly 'len' bytes from the client socket.  Returns 'len' on
  * success, a smaller non-negative value if the peer closed the connection,
  * WORKER_RC_TERMINATED if we have been asked to terminate meanwhile,
- * WORKER_RC_DISCONNECTED if the peer reset the connection, or a different
- * negative value on error. */
+ * WORKER_RC_DISCONNECTED if the connection was reset or timed out (see
+ * bankd_client_set_keepalive()), or a different negative value on error. */
 static int blocking_recv_exact(struct bankd_worker *worker, uint8_t *buf, unsigned int len)
 {
 	unsigned int received = 0;
@@ -233,15 +233,23 @@ static int blocking_recv_exact(struct bankd_worker *worker, uint8_t *buf, unsign
 		rc = wait_for_client_or_timeout(worker, 0);
 		if (rc > 0)
 			rc = recv(worker->client.fd, buf + received, len - received, 0);
-		if (rc == -1 && errno == EINTR) {
-			if (g_terminate)
-				return WORKER_RC_TERMINATED;
-			continue;
-		} else if (rc == -1 && errno == ECONNRESET)
-			return WORKER_RC_DISCONNECTED;
-		else if (rc < 0)
-			return rc;
-		else if (rc == 0)
+		if (rc < 0) {
+			switch (errno) {
+			case EINTR:
+				if (g_terminate)
+					return WORKER_RC_TERMINATED;
+				continue;
+			case ECONNRESET:
+			case ETIMEDOUT:
+			case EHOSTUNREACH:
+			case ENETUNREACH:
+				LOGW(worker, "Connection to client lost: %s\n", strerror(errno));
+				return WORKER_RC_DISCONNECTED;
+			default:
+				LOGW(worker, "Error reading from client: %s\n", strerror(errno));
+				return rc;
+			}
+		} else if (rc == 0)
 			break; /* connection closed by peer */
 		received += rc;
 	}
